@@ -13,19 +13,36 @@ TLDR: Tags are awesome and injecting configuration from AWS into our structs wit
 
 ## Getting started
 
-It's as simple as defining a struct, decorating it with tags, and loading it.
+It's as simple as defining a struct, decorating it with tags, and loading it. paramtag uses
+[AWS SDK for Go v2](https://github.com/aws/aws-sdk-go-v2) clients.
 
 ```Go
+import (
+    "github.com/DanBrown95/paramtag"
+    awsconfig "github.com/aws/aws-sdk-go-v2/config"
+    "github.com/aws/aws-sdk-go-v2/service/secretsmanager"
+    "github.com/aws/aws-sdk-go-v2/service/ssm"
+)
+
 type Config struct{
     Server   string `ssm:"/myapp/prod/server"`
     Port     int    `ssm:"/myapp/prod/port"`
     Password string `ssm:"/myapp/prod/password,decrypt"`
+    APIKey   string `secretmanager:"myapp/prod/api-key"`
 }
 
-//... meanwhile, more handwaving
+awsCfg, err := awsconfig.LoadDefaultConfig(ctx)
+if err != nil {
+    return err
+}
+
 cfg := Config{}
-paramtag.Load(ssmClient, &cfg)
+err = paramtag.Load(ctx, ssm.NewFromConfig(awsCfg), secretsmanager.NewFromConfig(awsCfg), &cfg)
 ```
+
+- `ssm:"name"` loads from Parameter Store; add `,decrypt` for a SecureString and `,json` to unmarshal JSON into the field.
+- `secretmanager:"name"` loads a secret's string value from Secrets Manager.
+- Either client may be `nil` when no field needs it.
 
 ## Runtime parameters
 
@@ -39,7 +56,7 @@ type Config struct{
 }
 
 cfg := Config{}
-paramtag.LoadWithParameters(ssmClient, &cfg, paramtag.P{"env": "prod"})
+err := paramtag.LoadWithParameters(ctx, ssm.NewFromConfig(awsCfg), nil, &cfg, paramtag.P{"env": "prod"})
 ```
 
 Using `Server` as an example, this will be computed to a key of `/myapp/prod/server` at runtime.

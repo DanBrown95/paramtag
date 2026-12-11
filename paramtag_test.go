@@ -1,6 +1,8 @@
 package paramtag
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"testing"
@@ -8,20 +10,25 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/service/secretsmanager"
-	"github.com/aws/aws-sdk-go/service/secretsmanager/secretsmanageriface"
-	"github.com/aws/aws-sdk-go/service/ssm"
-	"github.com/aws/aws-sdk-go/service/ssm/ssmiface"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
+)
+
+// The real v2 clients must keep satisfying the interfaces Load accepts.
+var (
+	_ SSMAPI            = (*ssm.Client)(nil)
+	_ SecretsManagerAPI = (*secretsmanager.Client)(nil)
 )
 
 type MockSSMClient struct {
-	ssmiface.SSMAPI
-	Data map[string]*ssm.GetParameterOutput
+	Data map[string]types.Parameter
+	// Decrypted records, per parameter name, the WithDecryption flag it was requested with.
+	Decrypted map[string]bool
 }
 
 type MockSecretsManagerClient struct {
-	secretsmanageriface.SecretsManagerAPI
 	Secrets map[string]string
 }
 
@@ -33,307 +40,92 @@ func NewMockSecretsManagerClient() *MockSecretsManagerClient {
 	}
 }
 
-func (m *MockSecretsManagerClient) GetSecretValue(input *secretsmanager.GetSecretValueInput) (*secretsmanager.GetSecretValueOutput, error) {
-	if val, ok := m.Secrets[*input.SecretId]; ok {
+func (m *MockSecretsManagerClient) GetSecretValue(ctx context.Context, input *secretsmanager.GetSecretValueInput, _ ...func(*secretsmanager.Options)) (*secretsmanager.GetSecretValueOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if val, ok := m.Secrets[aws.ToString(input.SecretId)]; ok {
 		return &secretsmanager.GetSecretValueOutput{
 			SecretString: aws.String(val),
 		}, nil
 	}
-	return nil, fmt.Errorf("secret not found: %s", *input.SecretId)
+	return nil, fmt.Errorf("secret not found: %s", aws.ToString(input.SecretId))
 }
 
-func (c MockSSMClient) GetParameter(i *ssm.GetParameterInput) (*ssm.GetParameterOutput, error) {
-	//TODO: Lookup key and mimic more closely how the aws sdk works, no key causes a panic
-	return c.Data[*i.Name], nil
-}
-
-func (c MockSSMClient) GetParameters(i *ssm.GetParametersInput) (*ssm.GetParametersOutput, error) {
+func (c *MockSSMClient) GetParameters(ctx context.Context, i *ssm.GetParametersInput, _ ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var out = new(ssm.GetParametersOutput)
 	if len(i.Names) > maxParameters {
 		return nil, fmt.Errorf("max parameters exceeded: received %d, max %d", len(i.Names), maxParameters)
 	}
+	if c.Decrypted == nil {
+		c.Decrypted = map[string]bool{}
+	}
 	for _, n := range i.Names {
-		p, ok := c.Data[aws.StringValue(n)]
+		c.Decrypted[n] = aws.ToBool(i.WithDecryption)
+		p, ok := c.Data[n]
 		if !ok {
 			out.InvalidParameters = append(out.InvalidParameters, n)
 		} else {
-			out.Parameters = append(out.Parameters, p.Parameter)
+			out.Parameters = append(out.Parameters, p)
 		}
 	}
 	return out, nil
 }
 
+func param(name, value string) types.Parameter {
+	return types.Parameter{
+		Name:  aws.String(name),
+		Type:  types.ParameterTypeString,
+		Value: aws.String(value),
+	}
+}
+
 func NewMockSSMClient() *MockSSMClient {
-	m := &MockSSMClient{}
-	m.Data = map[string]*ssm.GetParameterOutput{
-		"bool": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("bool"),
-				Type:  aws.String("string"),
-				Value: aws.String("true"),
-			},
-		},
-		"int": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("int"),
-				Type:  aws.String("string"),
-				Value: aws.String("2"),
-			},
-		},
-		"int8": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("int8"),
-				Type:  aws.String("string"),
-				Value: aws.String("3"),
-			},
-		},
-		"int16": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("int16"),
-				Type:  aws.String("string"),
-				Value: aws.String("4"),
-			},
-		},
-		"int32": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("int32"),
-				Type:  aws.String("string"),
-				Value: aws.String("5"),
-			},
-		},
-		"int64": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("int64"),
-				Type:  aws.String("string"),
-				Value: aws.String("6"),
-			},
-		},
-		"uint": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("uint"),
-				Type:  aws.String("string"),
-				Value: aws.String("7"),
-			},
-		},
-		"uint8": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("uint8"),
-				Type:  aws.String("string"),
-				Value: aws.String("8"),
-			},
-		},
-		"uint16": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("uint16"),
-				Type:  aws.String("string"),
-				Value: aws.String("9"),
-			},
-		},
-		"uint32": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("uint32"),
-				Type:  aws.String("string"),
-				Value: aws.String("10"),
-			},
-		},
-		"uint64": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("uint64"),
-				Type:  aws.String("string"),
-				Value: aws.String("11"),
-			},
-		},
-		"uintptr": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("uintptr"),
-				Type:  aws.String("string"),
-				Value: aws.String("12"),
-			},
-		},
-		"float32": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("float32"),
-				Type:  aws.String("string"),
-				Value: aws.String("12.1"),
-			},
-		},
-		"float64": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("float64"),
-				Type:  aws.String("string"),
-				Value: aws.String("12.2"),
-			},
-		},
-		"duration": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("duration"),
-				Type:  aws.String("string"),
-				Value: aws.String("3600000000000"),
-			},
-		},
-		"durationstring": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("durationstring"),
-				Type:  aws.String("string"),
-				Value: aws.String("3600s"),
-			},
-		},
-		"pbool": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("pbool"),
-				Type:  aws.String("string"),
-				Value: aws.String("true"),
-			},
-		},
-		"pint": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("pint"),
-				Type:  aws.String("string"),
-				Value: aws.String("13"),
-			},
-		},
-		"pint8": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("pint8"),
-				Type:  aws.String("string"),
-				Value: aws.String("14"),
-			},
-		},
-		"pint16": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("pint16"),
-				Type:  aws.String("string"),
-				Value: aws.String("15"),
-			},
-		},
-		"pint32": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("pint32"),
-				Type:  aws.String("string"),
-				Value: aws.String("16"),
-			},
-		},
-		"pint64": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("pint64"),
-				Type:  aws.String("string"),
-				Value: aws.String("17"),
-			},
-		},
-		"puint": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("puint"),
-				Type:  aws.String("string"),
-				Value: aws.String("18"),
-			},
-		},
-		"puint8": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("puint8"),
-				Type:  aws.String("string"),
-				Value: aws.String("19"),
-			},
-		},
-		"puint16": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("puint16"),
-				Type:  aws.String("string"),
-				Value: aws.String("20"),
-			},
-		},
-		"puint32": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("puint32"),
-				Type:  aws.String("string"),
-				Value: aws.String("21"),
-			},
-		},
-		"puint64": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("puint64"),
-				Type:  aws.String("string"),
-				Value: aws.String("22"),
-			},
-		},
-		"puintptr": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("puintptr"),
-				Type:  aws.String("string"),
-				Value: aws.String("23"),
-			},
-		},
-		"pfloat32": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("pfloat32"),
-				Type:  aws.String("string"),
-				Value: aws.String("23.1"),
-			},
-		},
-		"pfloat64": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("pfloat64"),
-				Type:  aws.String("string"),
-				Value: aws.String("23.2"),
-			},
-		},
-		"string": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("string"),
-				Type:  aws.String("string"),
-				Value: aws.String("this is a string"),
-			},
-		},
-		"pstring": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("pstring"),
-				Type:  aws.String("string"),
-				Value: aws.String("this is a ptr to a string"),
-			},
-		},
-		"sliceint": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("sliceint"),
-				Type:  aws.String("string"),
-				Value: aws.String("1,2,3,4,5"),
-			},
-		},
-		"pduration": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("pduration"),
-				Type:  aws.String("string"),
-				Value: aws.String("3600000000000"),
-			},
-		},
-		"pdurationString": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("pdurationstring"),
-				Type:  aws.String("string"),
-				Value: aws.String("3600s"),
-			},
-		},
-		"simplejson": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("simplejson"),
-				Type:  aws.String("string"),
-				Value: aws.String(`{"F1": 1, "F2": "2"}`),
-			},
-		},
-		"simplejsonarray": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("simplejsonarray"),
-				Type:  aws.String("string"),
-				Value: aws.String(`[{"F1": 1, "F2": "2"}]`),
-			},
-		},
-		"badjson": {
-			Parameter: &ssm.Parameter{
-				Name:  aws.String("badjson"),
-				Type:  aws.String("string"),
-				Value: aws.String("invalid"),
-			},
+	return &MockSSMClient{
+		Data: map[string]types.Parameter{
+			"bool":            param("bool", "true"),
+			"int":             param("int", "2"),
+			"int8":            param("int8", "3"),
+			"int16":           param("int16", "4"),
+			"int32":           param("int32", "5"),
+			"int64":           param("int64", "6"),
+			"uint":            param("uint", "7"),
+			"uint8":           param("uint8", "8"),
+			"uint16":          param("uint16", "9"),
+			"uint32":          param("uint32", "10"),
+			"uint64":          param("uint64", "11"),
+			"uintptr":         param("uintptr", "12"),
+			"float32":         param("float32", "12.1"),
+			"float64":         param("float64", "12.2"),
+			"duration":        param("duration", "3600000000000"),
+			"durationstring":  param("durationstring", "3600s"),
+			"pbool":           param("pbool", "true"),
+			"pint":            param("pint", "13"),
+			"pint8":           param("pint8", "14"),
+			"pint16":          param("pint16", "15"),
+			"pint32":          param("pint32", "16"),
+			"pint64":          param("pint64", "17"),
+			"puint":           param("puint", "18"),
+			"puint8":          param("puint8", "19"),
+			"puint16":         param("puint16", "20"),
+			"puint32":         param("puint32", "21"),
+			"puint64":         param("puint64", "22"),
+			"puintptr":        param("puintptr", "23"),
+			"pfloat32":        param("pfloat32", "23.1"),
+			"pfloat64":        param("pfloat64", "23.2"),
+			"string":          param("string", "this is a string"),
+			"pstring":         param("pstring", "this is a ptr to a string"),
+			"sliceint":        param("sliceint", "1,2,3,4,5"),
+			"pduration":       param("pduration", "3600000000000"),
+			"pdurationString": param("pdurationstring", "3600s"),
+			"simplejson":      param("simplejson", `{"F1": 1, "F2": "2"}`),
+			"simplejsonarray": param("simplejsonarray", `[{"F1": 1, "F2": "2"}]`),
+			"badjson":         param("badjson", "invalid"),
 		},
 	}
-	return m
 }
 
 func NewTypes() *Types {
@@ -430,14 +222,14 @@ func TestNonPtrAndNilInput(t *testing.T) {
 	m := NewMockSSMClient()
 	sm := NewMockSecretsManagerClient()
 	for n, tc := range tests {
-		err := Load(m, sm, tc.in)
+		err := Load(context.Background(), m, sm, tc.in)
 		assert.EqualErrorf(t, err, tc.want.Error(), "unexpected error while executing test %s", n)
 	}
 }
 
 func TestTypeConvert(t *testing.T) {
 	ex := NewTypes()
-	err := Load(NewMockSSMClient(), NewMockSecretsManagerClient(), ex)
+	err := Load(context.Background(), NewMockSSMClient(), NewMockSecretsManagerClient(), ex)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -460,7 +252,7 @@ func TestUnmarshalIface(t *testing.T) {
 		}}
 
 	for n, tc := range tests {
-		err := Load(NewMockSSMClient(), NewMockSecretsManagerClient(), tc.in)
+		err := Load(context.Background(), NewMockSSMClient(), NewMockSecretsManagerClient(), tc.in)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -491,7 +283,7 @@ func TestTypeConvertErrors(t *testing.T) {
 	}
 
 	for n, tc := range tests {
-		err := Load(NewMockSSMClient(), NewMockSecretsManagerClient(), tc.in)
+		err := Load(context.Background(), NewMockSSMClient(), NewMockSecretsManagerClient(), tc.in)
 		assert.EqualError(t, err, tc.want.Error(), "test '%s' failed", n)
 	}
 }
@@ -500,7 +292,7 @@ func TestInvalidParams(t *testing.T) {
 	var c struct {
 		Invalid string `ssm:"/no/such/param"`
 	}
-	err := Load(NewMockSSMClient(), NewMockSecretsManagerClient(), &c)
+	err := Load(context.Background(), NewMockSSMClient(), NewMockSecretsManagerClient(), &c)
 	assert.Error(t, err)
 }
 
@@ -512,13 +304,16 @@ func TestMixedPlainAndDecryptParams(t *testing.T) {
 		Decrypt2 int32  `ssm:"int32,decrypt"`
 		Secret   string `secretmanager:"mysecret"`
 	}
-	err := Load(NewMockSSMClient(), NewMockSecretsManagerClient(), &c)
+	ssmClient := NewMockSSMClient()
+	err := Load(context.Background(), ssmClient, NewMockSecretsManagerClient(), &c)
 	assert.NoError(t, err)
 	assert.Equal(t, c.Plain1, "this is a string")
 	assert.Equal(t, c.Plain2, true)
 	assert.Equal(t, c.Decrypt1, 2)
 	assert.Equal(t, c.Decrypt2, int32(5))
 	assert.Equal(t, c.Secret, "supersecret")
+	// Without WithDecryption, SSM returns a SecureString's ciphertext rather than failing.
+	assert.Equal(t, map[string]bool{"string": false, "bool": false, "int": true, "int32": true}, ssmClient.Decrypted)
 }
 
 type JSONTest struct {
@@ -538,7 +333,7 @@ type SimpleJSON struct {
 
 func TestJSON(t *testing.T) {
 	var j JSONTest
-	err := Load(NewMockSSMClient(), NewMockSecretsManagerClient(), &j)
+	err := Load(context.Background(), NewMockSSMClient(), NewMockSecretsManagerClient(), &j)
 	assert.NoError(t, err)
 	s := SimpleJSON{F1: 1, F2: "2"}
 	assert.Equal(t, s, j.JSON)
@@ -553,7 +348,7 @@ func TestJSONError(t *testing.T) {
 	var j struct {
 		SimpleJSON `ssm:"badjson,json"`
 	}
-	err := Load(NewMockSSMClient(), NewMockSecretsManagerClient(), &j)
+	err := Load(context.Background(), NewMockSSMClient(), NewMockSecretsManagerClient(), &j)
 	assert.Error(t, err)
 }
 
@@ -561,7 +356,7 @@ func TestJSONWithUnmarshallerError(t *testing.T) {
 	var j struct {
 		Test str `ssm:"string,json"`
 	}
-	err := Load(NewMockSSMClient(), NewMockSecretsManagerClient(), &j)
+	err := Load(context.Background(), NewMockSSMClient(), NewMockSecretsManagerClient(), &j)
 	assert.Error(t, err)
 }
 
@@ -699,4 +494,50 @@ func makePartitionFields(x []bool) []*field {
 		f[i] = &field{decrypt: x[i]}
 	}
 	return f
+}
+
+func TestNilClients(t *testing.T) {
+	ctx := context.Background()
+
+	var ssmOnly struct {
+		String string `ssm:"string"`
+	}
+	assert.NoError(t, Load(ctx, NewMockSSMClient(), nil, &ssmOnly), "an unused nil Secrets Manager client is fine")
+	assert.Equal(t, "this is a string", ssmOnly.String)
+
+	var secretOnly struct {
+		Secret string `secretmanager:"mysecret"`
+	}
+	assert.NoError(t, Load(ctx, nil, NewMockSecretsManagerClient(), &secretOnly), "an unused nil SSM client is fine")
+	assert.Equal(t, "supersecret", secretOnly.Secret)
+
+	var needsSecrets struct {
+		String string `ssm:"string"`
+		Secret string `secretmanager:"mysecret"`
+	}
+	assert.EqualError(t, Load(ctx, NewMockSSMClient(), nil, &needsSecrets),
+		`no Secrets Manager client given, but field Secret is tagged secretmanager:"mysecret"`)
+
+	var needsSSM struct {
+		Decrypted string `ssm:"string,decrypt"`
+	}
+	assert.EqualError(t, Load(ctx, nil, NewMockSecretsManagerClient(), &needsSSM),
+		`no SSM client given, but field Decrypted is tagged ssm:"string"`)
+}
+
+func TestContextIsPassedToClients(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	var c struct {
+		String string `ssm:"string"`
+	}
+	err := Load(ctx, NewMockSSMClient(), nil, &c)
+	assert.Truef(t, errors.Is(err, context.Canceled), "want context.Canceled from SSM, got %v", err)
+
+	var s struct {
+		Secret string `secretmanager:"mysecret"`
+	}
+	err = Load(ctx, nil, NewMockSecretsManagerClient(), &s)
+	assert.Truef(t, errors.Is(err, context.Canceled), "want context.Canceled from Secrets Manager, got %v", err)
 }

@@ -1,8 +1,10 @@
 // Package paramtag provides tags for loading parameters from AWS Parameter Store
+// and AWS Secrets Manager into struct fields.
 package paramtag
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,15 +14,26 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/service/secretsmanager"
-	"github.com/aws/aws-sdk-go/service/secretsmanager/secretsmanageriface"
-	"github.com/aws/aws-sdk-go/service/ssm"
-	"github.com/aws/aws-sdk-go/service/ssm/ssmiface"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 )
 
 // maxParameters is the maximum number of parameters that can be requested in a single call to GetParameters
 const maxParameters = 10
+
+// SSMAPI is the part of the Parameter Store client that paramtag uses.
+// *ssm.Client from aws-sdk-go-v2 satisfies it.
+type SSMAPI interface {
+	GetParameters(ctx context.Context, params *ssm.GetParametersInput, optFns ...func(*ssm.Options)) (*ssm.GetParametersOutput, error)
+}
+
+// SecretsManagerAPI is the part of the Secrets Manager client that paramtag uses.
+// *secretsmanager.Client from aws-sdk-go-v2 satisfies it.
+type SecretsManagerAPI interface {
+	GetSecretValue(ctx context.Context, params *secretsmanager.GetSecretValueInput, optFns ...func(*secretsmanager.Options)) (*secretsmanager.GetSecretValueOutput, error)
+}
 
 var durationType reflect.Type = reflect.TypeOf(time.Duration(0))
 
@@ -100,8 +113,10 @@ type P map[string]interface{}
 // match the array's typing.
 //
 // You can ignore a field by using "-" for a fields tag.  Unexported fields are also ignored.
-func Load(ssmClient ssmiface.SSMAPI, secretsClient secretsmanageriface.SecretsManagerAPI, v interface{}) error {
-	return LoadWithParameters(ssmClient, secretsClient, v, nil)
+//
+// Either client may be nil when no field needs it.
+func Load(ctx context.Context, ssmClient SSMAPI, secretsClient SecretsManagerAPI, v interface{}) error {
+	return LoadWithParameters(ctx, ssmClient, secretsClient, v, nil)
 }
 
 // LoadWithParameters loads AWS Parameter Store parameters based on the defined tags, performing parameter
@@ -112,7 +127,9 @@ func Load(ssmClient ssmiface.SSMAPI, secretsClient secretsmanageriface.SecretsMa
 // match the array's typing.
 //
 // You can ignore a field by using "-" for a fields tag.  Unexported fields are also ignored.
-func LoadWithParameters(ssmClient ssmiface.SSMAPI, secretsClient secretsmanageriface.SecretsManagerAPI, v interface{}, data interface{}) error {
+//
+// Either client may be nil when no field needs it.
+func LoadWithParameters(ctx context.Context, ssmClient SSMAPI, secretsClient SecretsManagerAPI, v interface{}, data interface{}) error {
 	rv := reflect.ValueOf(v)
 	if rv.Kind() != reflect.Ptr || rv.IsNil() {
 		return &InvalidTypeError{Type: reflect.TypeOf(v)}
@@ -121,11 +138,11 @@ func LoadWithParameters(ssmClient ssmiface.SSMAPI, secretsClient secretsmanageri
 	if err != nil {
 		return err
 	}
-	return load(ssmClient, secretsClient, t)
+	return load(ctx, ssmClient, secretsClient, t)
 }
 
-// load fields from AWS Parameter Store
-func load(ssmClient ssmiface.SSMAPI, secretsClient secretsmanageriface.SecretsManagerAPI, fields []*field) error {
+// load fields from AWS Parameter Store and AWS Secrets Manager
+func load(ctx context.Context, ssmClient SSMAPI, secretsClient SecretsManagerAPI, fields []*field) error {
 	var ssmPlain, ssmDecrypt, secrets []*field
 	for _, f := range fields {
 		if f.fromSecrets {
@@ -137,20 +154,35 @@ func load(ssmClient ssmiface.SSMAPI, secretsClient secretsmanageriface.SecretsMa
 		}
 	}
 
+	// A nil client is fine until a field needs it; fail with the field's key
+	// rather than a nil pointer panic.
+	if ssmClient == nil {
+		ssmFields := ssmPlain
+		if len(ssmFields) == 0 {
+			ssmFields = ssmDecrypt
+		}
+		if len(ssmFields) > 0 {
+			return fmt.Errorf("no SSM client given, but field %s is tagged ssm:%q", ssmFields[0].field.Name, ssmFields[0].key)
+		}
+	}
+	if secretsClient == nil && len(secrets) > 0 {
+		return fmt.Errorf("no Secrets Manager client given, but field %s is tagged secretmanager:%q", secrets[0].field.Name, secrets[0].key)
+	}
+
 	if err := batchIterateFields(ssmPlain, maxParameters, func(f []*field) error {
-		return loadParameters(ssmClient, f, false)
+		return loadParameters(ctx, ssmClient, f, false)
 	}); err != nil {
 		return err
 	}
 
 	if err := batchIterateFields(ssmDecrypt, maxParameters, func(f []*field) error {
-		return loadParameters(ssmClient, f, true)
+		return loadParameters(ctx, ssmClient, f, true)
 	}); err != nil {
 		return err
 	}
 
 	if err := batchIterateFields(secrets, 1, func(f []*field) error {
-		return loadSecrets(secretsClient, f)
+		return loadSecrets(ctx, secretsClient, f)
 	}); err != nil {
 		return err
 	}
@@ -189,15 +221,15 @@ func batchIterateFields(f []*field, batchSize int, g func([]*field) error) error
 	return nil
 }
 
-func loadSecrets(c secretsmanageriface.SecretsManagerAPI, f []*field) error {
+func loadSecrets(ctx context.Context, c SecretsManagerAPI, f []*field) error {
 	for _, x := range f {
-		out, err := c.GetSecretValue(&secretsmanager.GetSecretValueInput{
+		out, err := c.GetSecretValue(ctx, &secretsmanager.GetSecretValueInput{
 			SecretId: aws.String(x.key),
 		})
 		if err != nil {
 			return fmt.Errorf("failed to retrieve secret for key '%s': %w", x.key, err)
 		}
-		value := aws.StringValue(out.SecretString)
+		value := aws.ToString(out.SecretString)
 		err = set(x, value)
 		if err != nil {
 			switch err := err.(type) {
@@ -211,8 +243,8 @@ func loadSecrets(c secretsmanageriface.SecretsManagerAPI, f []*field) error {
 	return nil
 }
 
-func loadParameters(c ssmiface.SSMAPI, f []*field, decrypt bool) error {
-	params, err := getParameters(c, f, decrypt)
+func loadParameters(ctx context.Context, c SSMAPI, f []*field, decrypt bool) error {
+	params, err := getParameters(ctx, c, f, decrypt)
 	if err != nil {
 		return err
 	}
@@ -222,7 +254,7 @@ func loadParameters(c ssmiface.SSMAPI, f []*field, decrypt bool) error {
 		if !ok {
 			return fmt.Errorf("failed to load parameter for key '%s'", x.key)
 		}
-		err = set(x, aws.StringValue(p.Value))
+		err = set(x, aws.ToString(p.Value))
 		if err != nil {
 			switch err := err.(type) {
 			case *ConvertTypeError:
@@ -236,8 +268,8 @@ func loadParameters(c ssmiface.SSMAPI, f []*field, decrypt bool) error {
 	return nil
 }
 
-func getParameters(c ssmiface.SSMAPI, f []*field, decrypt bool) ([]*ssm.Parameter, error) {
-	res, err := c.GetParameters(&ssm.GetParametersInput{
+func getParameters(ctx context.Context, c SSMAPI, f []*field, decrypt bool) ([]types.Parameter, error) {
+	res, err := c.GetParameters(ctx, &ssm.GetParametersInput{
 		Names:          parameterNames(f),
 		WithDecryption: aws.Bool(decrypt),
 	})
@@ -246,24 +278,24 @@ func getParameters(c ssmiface.SSMAPI, f []*field, decrypt bool) ([]*ssm.Paramete
 	}
 	if len(res.InvalidParameters) != 0 {
 		return nil, fmt.Errorf("invalid parameters: %s",
-			strings.Join(aws.StringValueSlice(res.InvalidParameters), ", "),
+			strings.Join(res.InvalidParameters, ", "),
 		)
 	}
 	return res.Parameters, nil
 }
 
-func parameterNames(f []*field) []*string {
-	names := make([]*string, len(f))
+func parameterNames(f []*field) []string {
+	names := make([]string, len(f))
 	for i := range f {
-		names[i] = aws.String(f[i].key)
+		names[i] = f[i].key
 	}
 	return names
 }
 
-func indexParameters(params []*ssm.Parameter) map[string]*ssm.Parameter {
-	idx := make(map[string]*ssm.Parameter, len(params))
+func indexParameters(params []types.Parameter) map[string]types.Parameter {
+	idx := make(map[string]types.Parameter, len(params))
 	for _, p := range params {
-		idx[aws.StringValue(p.Name)] = p
+		idx[aws.ToString(p.Name)] = p
 	}
 	return idx
 }
